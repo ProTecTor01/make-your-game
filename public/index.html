@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Make Your Game: Bomberman</title>
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <main class="shell">
+      <section class="hud" aria-label="Game status">
+        <div class="brand">
+          <span class="mark"></span>
+          <strong>Blast Grid</strong>
+        </div>
+        <div class="stats">
+          <span>Time <b id="time">03:00</b></span>
+          <span>Score <b id="score">0</b></span>
+          <span>Lives <b id="lives">3</b></span>
+          <span>FPS <b id="fps">60</b></span>
+        </div>
+      </section>
+
+      <section class="stage-wrap">
+        <aside class="panel">
+          <div class="group">
+            <label for="mode">Mode</label>
+            <select id="mode">
+              <option value="solo">Solo</option>
+              <option value="duo">Local Duo</option>
+              <option value="host">Online Host</option>
+              <option value="join">Online Join</option>
+            </select>
+          </div>
+
+          <div class="group">
+            <label for="room">Room</label>
+            <input id="room" maxlength="16" value="BOMB-01" autocomplete="off">
+          </div>
+
+          <div class="toolbar">
+            <button id="start" type="button" title="Start or restart">Start</button>
+            <button id="save" type="button" title="Save game">Save</button>
+            <button id="load" type="button" title="Load game">Load</button>
+          </div>
+
+          <div class="toolbar">
+            <button id="pause" type="button" title="Pause or continue">Pause</button>
+            <button id="join" type="button" title="Connect online">Connect</button>
+          </div>
+
+          <div class="controls-panel">
+            <div class="controls-head">
+              <strong>Controls</strong>
+              <button id="resetControls" type="button">Reset</button>
+            </div>
+
+            <div class="control-section">
+              <span>Player 1 / Online</span>
+              <div class="bind-grid" data-player="p1">
+                <button type="button" data-action="up">W</button>
+                <button type="button" data-action="down">S</button>
+                <button type="button" data-action="left">A</button>
+                <button type="button" data-action="right">D</button>
+                <button type="button" data-action="bomb">Space</button>
+              </div>
+            </div>
+
+            <div class="control-section">
+              <span>Player 2</span>
+              <div class="bind-grid" data-player="p2">
+                <button type="button" data-action="up">Up</button>
+                <button type="button" data-action="down">Down</button>
+                <button type="button" data-action="left">Left</button>
+                <button type="button" data-action="right">Right</button>
+                <button type="button" data-action="bomb">Enter</button>
+              </div>
+            </div>
+
+            <div class="control-section">
+              <span>Player 3</span>
+              <div class="bind-grid" data-player="p3">
+                <button type="button" data-action="up">I</button>
+                <button type="button" data-action="down">K</button>
+                <button type="button" data-action="left">J</button>
+                <button type="button" data-action="right">L</button>
+                <button type="button" data-action="bomb">U</button>
+              </div>
+            </div>
+
+            <div class="control-section">
+              <span>Player 4</span>
+              <div class="bind-grid" data-player="p4">
+                <button type="button" data-action="up">Num 8</button>
+                <button type="button" data-action="down">Num 5</button>
+                <button type="button" data-action="left">Num 4</button>
+                <button type="button" data-action="right">Num 6</button>
+                <button type="button" data-action="bomb">Num 0</button>
+              </div>
+            </div>
+          </div>
+
+          <p id="status" class="status">Ready</p>
+        </aside>
+
+        <div class="board-frame">
+          <div id="board" class="board" aria-label="Bomberman board">
+            <div id="tiles" class="tiles"></div>
+            <div id="flames" class="flames"></div>
+            <div id="entities" class="entities"></div>
+          </div>
+          <div id="pauseMenu" class="pause-menu hidden">
+            <h1>Paused</h1>
+            <div class="toolbar">
+              <button id="continue" type="button">Continue</button>
+              <button id="restart" type="button">Restart</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="js/game.js?v=2"></script>
+  </body>
+</html>
