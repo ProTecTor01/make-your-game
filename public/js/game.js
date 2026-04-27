@@ -540,8 +540,9 @@ function chooseBotAction(bot) {
   }
   if (!path) {
     const powerPath = findPathToPower(bot);
+    const attackPath = findPathToAttackSpot(bot, enemies);
     const enemyPath = findPathToNearestEnemy(bot, enemies);
-    path = powerPath && (!enemyPath || powerPath.length <= enemyPath.length + 2) ? powerPath : enemyPath;
+    path = attackPath || (powerPath && (!enemyPath || powerPath.length <= enemyPath.length + 2) ? powerPath : enemyPath);
   }
   if (!path) {
     path = findPathToBreakableWall(bot);
@@ -560,8 +561,8 @@ function maybeBotBomb(bot) {
   const escape = findSafePath(bot, { x, y, range: bot.range, owner: bot.id, timer: BOMB_TIME });
   if (!escape) return;
   const target = nearest(bot, botEnemies(bot));
-  const shouldAttack = target && canBombHit(bot, target);
-  const shouldBreak = hasAdjacentBlock(x, y);
+  const shouldAttack = target && canBombFromCellHit(bot, { x, y }, target);
+  const shouldBreak = hasAdjacentBlock(x, y) && (!target || distance(x, y, Math.round(target.x), Math.round(target.y)) > 1);
   if (shouldAttack || shouldBreak) {
     placeBomb(bot);
     bot.path = escape;
@@ -577,9 +578,9 @@ function botEnemies(bot) {
   ];
 }
 
-function canBombHit(bot, target) {
-  const bx = Math.round(bot.x);
-  const by = Math.round(bot.y);
+function canBombFromCellHit(bot, cell, target) {
+  const bx = cell.x;
+  const by = cell.y;
   const tx = Math.round(target.x);
   const ty = Math.round(target.y);
   if (bx !== tx && by !== ty) return false;
@@ -681,12 +682,43 @@ function findPathToNearestEnemy(bot, enemies) {
   });
 }
 
+function findPathToAttackSpot(bot, enemies) {
+  if (!enemies.length) return null;
+  return findPath(bot, (cell) => {
+    if (dangerAt(cell.x, cell.y) > 0) return false;
+    if (!enemies.some((enemy) => canBombFromCellHit(bot, cell, enemy))) return false;
+    return Boolean(findEscapePathFromCell(bot, cell));
+  }, {
+    maxDepth: 14,
+    avoidDanger: true,
+    score: (cell) => {
+      const target = nearest(cell, enemies.map((enemy) => actorCell(enemy)));
+      return target ? distance(cell.x, cell.y, target.x, target.y) : 0;
+    },
+  });
+}
+
 function findPathToBreakableWall(bot) {
-  return findPath(bot, (cell) => hasAdjacentBlock(cell.x, cell.y), { maxDepth: 14, avoidDanger: true });
+  return findPath(bot, (cell) => hasAdjacentBlock(cell.x, cell.y) && Boolean(findEscapePathFromCell(bot, cell)), {
+    maxDepth: 14,
+    avoidDanger: true,
+  });
+}
+
+function findEscapePathFromCell(bot, cell) {
+  return findPath(bot, (candidate) => {
+    if (candidate.depth === 0) return false;
+    return dangerAt(candidate.x, candidate.y, { x: cell.x, y: cell.y, range: bot.range, owner: bot.id, timer: BOMB_TIME }) === 0;
+  }, {
+    start: cell,
+    extraBomb: { x: cell.x, y: cell.y, range: bot.range, owner: bot.id, timer: BOMB_TIME },
+    maxDepth: 6,
+    allowFutureDanger: true,
+  });
 }
 
 function findPath(bot, goal, options = {}) {
-  const start = actorCell(bot);
+  const start = options.start || actorCell(bot);
   const queue = [{ ...start, depth: 0, path: [] }];
   const seen = new Set([`${start.x},${start.y}`]);
   const matches = [];
@@ -834,9 +866,10 @@ function inBounds(x, y) {
 
 function checkWinner() {
   const alive = aliveContestants();
+  const alivePlayers = state.players.filter((player) => !player.dead);
   if (alive.length === 1) endGame("Game over.", alive[0]);
   else if (!state.players.some((player) => !player.dead)) endGame("All players are out.", alive[0] || null);
-  else if (!state.bots.some((bot) => !bot.dead)) endGame("Arena cleared.", bestAlivePlayer());
+  else if (!state.bots.some((bot) => !bot.dead) && alivePlayers.length === 1) endGame("Arena cleared.", { type: "player", actor: alivePlayers[0] });
 }
 
 function aliveContestants() {
