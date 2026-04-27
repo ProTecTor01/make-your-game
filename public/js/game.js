@@ -2,13 +2,23 @@ const W = 15;
 const H = 13;
 const GAME_SECONDS = 180;
 const BOMB_TIME = 2.1;
-const FLAME_TIME = 0.42;
+const FLAME_TIME = 0.52;
 const MAX_PLAYERS = 4;
+const ACTOR_RADIUS = 0.39;
+const ACTOR_GAP = 0.72;
+const BOT_LOOKAHEAD = 8;
+const COUNTDOWN_SECONDS = 3;
 const SPAWNS = [
   { x: 1, y: 1 },
   { x: W - 2, y: H - 2 },
   { x: W - 2, y: 1 },
   { x: 1, y: H - 2 },
+];
+const SPAWN_CLEAR_TILES = [
+  [{ x: 1, y: 1 }, { x: 2, y: 1 }, { x: 1, y: 2 }],
+  [{ x: W - 2, y: H - 2 }, { x: W - 3, y: H - 2 }, { x: W - 2, y: H - 3 }],
+  [{ x: W - 2, y: 1 }, { x: W - 3, y: 1 }, { x: W - 2, y: 2 }],
+  [{ x: 1, y: H - 2 }, { x: 2, y: H - 2 }, { x: 1, y: H - 3 }],
 ];
 const SKINS = ["p1", "p2", "p3", "p4"];
 const CONTROL_STORAGE_KEY = "blast-grid-controls";
@@ -56,6 +66,9 @@ const els = {
   mode: document.querySelector("#mode"),
   room: document.querySelector("#room"),
   status: document.querySelector("#status"),
+  startOverlay: document.querySelector("#startOverlay"),
+  startOverlayTitle: document.querySelector("#startOverlayTitle"),
+  startOverlayHint: document.querySelector("#startOverlayHint"),
   pauseMenu: document.querySelector("#pauseMenu"),
   start: document.querySelector("#start"),
   save: document.querySelector("#save"),
@@ -160,6 +173,10 @@ function startGame(mode = "solo", restored = null) {
     running: true,
     paused: false,
     winner: "",
+    phase: "waiting",
+    countdown: COUNTDOWN_SECONDS,
+    ready: {},
+    readyLocks: {},
     elapsed: 0,
     score: 0,
     timeLeft: GAME_SECONDS,
@@ -184,6 +201,10 @@ function emptyJoinState() {
     running: false,
     paused: false,
     winner: "",
+    phase: "waiting",
+    countdown: COUNTDOWN_SECONDS,
+    ready: {},
+    readyLocks: {},
     elapsed: 0,
     score: 0,
     timeLeft: GAME_SECONDS,
@@ -208,8 +229,8 @@ function makeMap() {
   for (let y = 0; y < H; y++) {
     const row = [];
     for (let x = 0; x < W; x++) {
-      const hardWall = x === 0 || y === 0 || x === W - 1 || y === H - 1 || (x % 2 === 0 && y % 2 === 0);
-      const nearSpawn = isNearSpawn(x, y);
+      const hardWall = !isSpawnSafeTile(x, y) && (x === 0 || y === 0 || x === W - 1 || y === H - 1 || (x % 2 === 0 && y % 2 === 0));
+      const nearSpawn = isSpawnSafeTile(x, y);
       row.push(hardWall ? "wall" : (!nearSpawn && Math.random() < 0.42 ? "block" : "floor"));
     }
     map.push(row);
@@ -217,8 +238,8 @@ function makeMap() {
   return map;
 }
 
-function isNearSpawn(x, y) {
-  return (x <= 2 && y <= 2) || (x >= W - 3 && y >= H - 3) || (x <= 2 && y >= H - 3) || (x >= W - 3 && y <= 2);
+function isSpawnSafeTile(x, y) {
+  return SPAWN_CLEAR_TILES.some((tiles) => tiles.some((tile) => tile.x === x && tile.y === y));
 }
 
 function makePlayers(mode) {
@@ -256,10 +277,6 @@ function makeBots(mode) {
   for (let slot = 0; slot < MAX_PLAYERS; slot++) {
     if (!occupied.has(slot)) bots.push(makeSlotBot(slot));
   }
-  if (mode !== "host") {
-    bots.push(makeArenaBot("bot-extra-1", W - 4, 3, 4));
-    bots.push(makeArenaBot("bot-extra-2", 3, H - 4, 5));
-  }
   return bots;
 }
 
@@ -275,8 +292,12 @@ function makeArenaBot(id, x, y, index, slot = -1) {
     x,
     y,
     speed: 2.1 + index * 0.12,
+    bombs: 1,
+    range: 2,
+    cooldown: 0,
     dirX: 0,
     dirY: 0,
+    path: [],
     rethink: 0.1 + index * 0.2,
     dead: false,
   };
@@ -298,17 +319,56 @@ function loop(now) {
 }
 
 function update(dt) {
+  if (state.phase !== "play") {
+    updateReadyPhase(dt);
+    maybeBroadcastState();
+    return;
+  }
+
   state.elapsed += dt;
   state.timeLeft = Math.max(0, GAME_SECONDS - state.elapsed);
   if (state.timeLeft <= 0) {
-    endGame("Time is up.");
+    endGame("Time is up.", winnerByScore());
+    return;
   }
 
   updatePlayers(dt);
   updateBots(dt);
+  updateBombPassability();
   updateBombs(dt);
   updateFlames(dt);
+  state.startFlash = Math.max(0, (state.startFlash || 0) - dt);
+  checkWinner();
   maybeBroadcastState();
+}
+
+function updateReadyPhase(dt) {
+  updateReadyInputs();
+  if (state.phase === "waiting" && allPlayersReady()) {
+    state.phase = "countdown";
+    state.countdown = COUNTDOWN_SECONDS;
+  }
+  if (state.phase === "countdown") {
+    state.countdown = Math.max(0, state.countdown - dt);
+    if (state.countdown <= 0) {
+      state.phase = "play";
+      state.startFlash = 0.65;
+      state.readyLocks = Object.fromEntries(state.players.map((player) => [player.id, true]));
+    }
+  }
+}
+
+function updateReadyInputs() {
+  for (const player of state.players) {
+    if (player.dead || state.ready?.[player.id]) continue;
+    const input = inputForPlayer(player);
+    if (input.bomb) state.ready[player.id] = true;
+  }
+}
+
+function allPlayersReady() {
+  const activePlayers = state.players.filter((player) => !player.dead);
+  return activePlayers.length > 0 && activePlayers.every((player) => state.ready?.[player.id]);
 }
 
 function updatePlayers(dt) {
@@ -318,7 +378,8 @@ function updatePlayers(dt) {
     player.invulnerable = Math.max(0, player.invulnerable - dt);
     const input = inputForPlayer(player);
     moveActor(player, input.x, input.y, player.speed, dt);
-    if (input.bomb) placeBomb(player);
+    if (state.readyLocks?.[player.id] && !input.bomb) state.readyLocks[player.id] = false;
+    if (input.bomb && !state.readyLocks?.[player.id]) placeBomb(player);
     pickupPower(player);
   }
 }
@@ -347,31 +408,67 @@ function keysToVector(bindings) {
 
 function moveActor(actor, dirX, dirY, speed, dt) {
   if (!dirX && !dirY) return;
+  const aligned = alignToGrid(actor.x, actor.y, dirX, dirY, speed, dt);
+  actor.x = aligned.x;
+  actor.y = aligned.y;
   const nextX = actor.x + dirX * speed * dt;
   const nextY = actor.y + dirY * speed * dt;
   if (canStand(nextX, actor.y, actor.id)) actor.x = nextX;
   if (canStand(actor.x, nextY, actor.id)) actor.y = nextY;
 }
 
+function alignToGrid(x, y, dirX, dirY, speed, dt) {
+  const snap = speed * dt * 1.5;
+  if (dirX && !dirY) y = approach(y, Math.round(y), snap);
+  if (dirY && !dirX) x = approach(x, Math.round(x), snap);
+  return { x, y };
+}
+
+function approach(value, target, amount) {
+  if (Math.abs(value - target) <= amount) return target;
+  return value + Math.sign(target - value) * amount;
+}
+
 function canStand(x, y, actorId = "") {
-  const radius = 0.31;
   const centerX = x + 0.5;
   const centerY = y + 0.5;
   const checks = [
-    [centerX - radius, centerY - radius],
-    [centerX + radius, centerY - radius],
-    [centerX - radius, centerY + radius],
-    [centerX + radius, centerY + radius],
+    [centerX - ACTOR_RADIUS, centerY - ACTOR_RADIUS],
+    [centerX + ACTOR_RADIUS, centerY - ACTOR_RADIUS],
+    [centerX - ACTOR_RADIUS, centerY + ACTOR_RADIUS],
+    [centerX + ACTOR_RADIUS, centerY + ACTOR_RADIUS],
   ];
 
-  return checks.every(([cx, cy]) => {
+  const openTiles = checks.every(([cx, cy]) => {
     const gx = Math.floor(cx);
     const gy = Math.floor(cy);
     if (!inBounds(gx, gy)) return false;
     const tile = state.map[gy][gx];
     if (tile === "wall" || tile === "block") return false;
-    return !state.bombs.some((bomb) => bomb.owner !== actorId && bomb.x === gx && bomb.y === gy);
+    return !state.bombs.some((bomb) => blocksActorOnBomb(bomb, actorId, gx, gy));
   });
+  return openTiles && !touchesActor(centerX, centerY, actorId);
+}
+
+function blocksActorOnBomb(bomb, actorId, x, y) {
+  if (bomb.x !== x || bomb.y !== y) return false;
+  if (bomb.passableFor?.includes(actorId)) return false;
+  if (bomb.owner !== actorId) return true;
+  const actor = allActors().find((item) => item.id === actorId);
+  return !actor || Math.round(actor.x) !== bomb.x || Math.round(actor.y) !== bomb.y;
+}
+
+function touchesActor(centerX, centerY, actorId) {
+  return allActors().some((actor) => {
+    if (actor.dead || actor.id === actorId) return false;
+    const dx = centerX - (actor.x + 0.5);
+    const dy = centerY - (actor.y + 0.5);
+    return Math.hypot(dx, dy) < ACTOR_GAP;
+  });
+}
+
+function allActors() {
+  return [...state.players, ...state.bots];
 }
 
 function placeBomb(player) {
@@ -380,54 +477,257 @@ function placeBomb(player) {
   const y = Math.round(player.y);
   const active = state.bombs.filter((bomb) => bomb.owner === player.id).length;
   if (active >= player.bombs || state.bombs.some((bomb) => bomb.x === x && bomb.y === y)) return;
-  state.bombs.push({ id: `bomb-${state.nextId++}`, owner: player.id, x, y, range: player.range, timer: BOMB_TIME });
+  state.bombs.push({ id: `bomb-${state.nextId++}`, owner: player.id, x, y, range: player.range, timer: BOMB_TIME, passableFor: [player.id] });
   player.cooldown = 0.34;
+}
+
+function updateBombPassability() {
+  for (const bomb of state.bombs) {
+    if (!Array.isArray(bomb.passableFor) || !bomb.passableFor.length) continue;
+    bomb.passableFor = bomb.passableFor.filter((actorId) => {
+      const actor = allActors().find((item) => item.id === actorId && !item.dead);
+      return actor && actorOverlapsTile(actor, bomb.x, bomb.y);
+    });
+  }
+}
+
+function actorOverlapsTile(actor, tileX, tileY) {
+  const centerX = actor.x + 0.5;
+  const centerY = actor.y + 0.5;
+  return centerX + ACTOR_RADIUS > tileX &&
+    centerX - ACTOR_RADIUS < tileX + 1 &&
+    centerY + ACTOR_RADIUS > tileY &&
+    centerY - ACTOR_RADIUS < tileY + 1;
 }
 
 function pickupPower(player) {
   const x = Math.round(player.x);
   const y = Math.round(player.y);
-  if (state.map[y]?.[x] !== "power") return;
+  const power = state.map[y]?.[x];
+  if (power !== "power-range" && power !== "power-bomb") return;
   state.map[y][x] = "floor";
-  if (Math.random() < 0.5) player.range += 1;
+  if (power === "power-range") player.range += 1;
   else player.bombs += 1;
   state.score += 75;
 }
 
 function updateBots(dt) {
-  const livingPlayers = state.players.filter((player) => !player.dead);
   for (const bot of state.bots) {
     if (bot.dead) continue;
+    bot.cooldown = Math.max(0, bot.cooldown - dt);
     bot.rethink -= dt;
     if (bot.rethink <= 0 || !canStand(bot.x + bot.dirX * 0.36, bot.y + bot.dirY * 0.36, bot.id)) {
-      chooseBotDirection(bot, livingPlayers);
+      chooseBotAction(bot);
     }
     moveActor(bot, bot.dirX, bot.dirY, bot.speed, dt);
+    maybeBotBomb(bot);
+    pickupPower(bot);
     if (isOnFlame(bot.x, bot.y)) killBot(bot);
   }
 }
 
-function chooseBotDirection(bot, players) {
-  const target = nearest(bot, players);
-  const options = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-    [0, 0],
-  ].filter(([x, y]) => canStand(bot.x + x * 0.5, bot.y + y * 0.5, bot.id));
+function chooseBotAction(bot) {
+  const cell = actorCell(bot);
+  const danger = dangerAt(cell.x, cell.y);
+  const enemies = botEnemies(bot);
+  let path = null;
 
-  options.sort((a, b) => {
-    if (!target) return Math.random() - 0.5;
-    const da = distance(bot.x + a[0], bot.y + a[1], target.x, target.y);
-    const db = distance(bot.x + b[0], bot.y + b[1], target.x, target.y);
-    return da - db;
+  if (danger > 0) {
+    path = findSafePath(bot);
+  }
+  if (!path && bot.path?.length) {
+    path = trimPath(bot, bot.path);
+  }
+  if (!path) {
+    const powerPath = findPathToPower(bot);
+    const enemyPath = findPathToNearestEnemy(bot, enemies);
+    path = powerPath && (!enemyPath || powerPath.length <= enemyPath.length + 2) ? powerPath : enemyPath;
+  }
+  if (!path) {
+    path = findPathToBreakableWall(bot);
+  }
+
+  bot.path = path || [];
+  setBotDirectionFromPath(bot, bot.path);
+  bot.rethink = danger > 0 ? 0.08 : 0.22 + Math.random() * 0.28;
+}
+
+function maybeBotBomb(bot) {
+  if (bot.cooldown > 0) return;
+  const x = Math.round(bot.x);
+  const y = Math.round(bot.y);
+  if (dangerAt(x, y) > 0) return;
+  const escape = findSafePath(bot, { x, y, range: bot.range, owner: bot.id, timer: BOMB_TIME });
+  if (!escape) return;
+  const target = nearest(bot, botEnemies(bot));
+  const shouldAttack = target && canBombHit(bot, target);
+  const shouldBreak = hasAdjacentBlock(x, y);
+  if (shouldAttack || shouldBreak) {
+    placeBomb(bot);
+    bot.path = escape;
+    setBotDirectionFromPath(bot, bot.path);
+    bot.rethink = 0.08;
+  }
+}
+
+function botEnemies(bot) {
+  return [
+    ...state.players.filter((player) => !player.dead),
+    ...state.bots.filter((other) => !other.dead && other.id !== bot.id),
+  ];
+}
+
+function canBombHit(bot, target) {
+  const bx = Math.round(bot.x);
+  const by = Math.round(bot.y);
+  const tx = Math.round(target.x);
+  const ty = Math.round(target.y);
+  if (bx !== tx && by !== ty) return false;
+  if (distance(bx, by, tx, ty) > bot.range) return false;
+  const dx = Math.sign(tx - bx);
+  const dy = Math.sign(ty - by);
+  for (let step = 1; step <= distance(bx, by, tx, ty); step++) {
+    const tile = state.map[by + dy * step]?.[bx + dx * step];
+    if (tile === "wall" || tile === "block") return false;
+  }
+  return true;
+}
+
+function hasAdjacentBlock(x, y) {
+  return [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => state.map[y + dy]?.[x + dx] === "block");
+}
+
+function isDangerTile(x, y) {
+  return dangerAt(x, y) > 0;
+}
+
+function dangerAt(x, y, extraBomb = null) {
+  if (isFlameTile(x, y)) return 100;
+  const bombs = extraBomb ? [...state.bombs, extraBomb] : state.bombs;
+  let danger = 0;
+  for (const bomb of bombs) {
+    if (!blastTiles(bomb).has(`${x},${y}`)) continue;
+    danger = Math.max(danger, bomb.timer <= 0.7 ? 90 : 35);
+  }
+  return danger;
+}
+
+function blastTiles(bomb) {
+  const tiles = new Set([`${bomb.x},${bomb.y}`]);
+  for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    for (let step = 1; step <= bomb.range; step++) {
+      const x = bomb.x + dx * step;
+      const y = bomb.y + dy * step;
+      if (!inBounds(x, y) || state.map[y][x] === "wall") break;
+      tiles.add(`${x},${y}`);
+      if (state.map[y][x] === "block") break;
+    }
+  }
+  return tiles;
+}
+
+function actorCell(actor) {
+  return { x: Math.round(actor.x), y: Math.round(actor.y) };
+}
+
+function setBotDirectionFromPath(bot, path) {
+  const next = path?.[0];
+  if (!next) {
+    bot.dirX = 0;
+    bot.dirY = 0;
+    return;
+  }
+  const dx = next.x - bot.x;
+  const dy = next.y - bot.y;
+  bot.dirX = Math.abs(dx) > 0.08 ? Math.sign(dx) : 0;
+  bot.dirY = !bot.dirX && Math.abs(dy) > 0.08 ? Math.sign(dy) : 0;
+  if (Math.abs(next.x - bot.x) < 0.16 && Math.abs(next.y - bot.y) < 0.16) path.shift();
+}
+
+function trimPath(bot, path) {
+  const next = path[0];
+  if (!next || !canEnterCell(next.x, next.y, bot.id, actorCell(bot)) || isDangerTile(next.x, next.y)) return null;
+  return path;
+}
+
+function findSafePath(bot, extraBomb = null) {
+  return findPath(bot, (cell) => {
+    if (cell.depth === 0) return false;
+    return dangerAt(cell.x, cell.y, extraBomb) === 0;
+  }, {
+    extraBomb,
+    maxDepth: extraBomb ? 6 : BOT_LOOKAHEAD,
+    allowFutureDanger: true,
+    score: (cell) => dangerAt(cell.x, cell.y, extraBomb) * 10 + cell.depth,
   });
+}
 
-  const pick = Math.random() < 0.68 ? options[0] : options[Math.floor(Math.random() * options.length)];
-  bot.dirX = pick?.[0] || 0;
-  bot.dirY = pick?.[1] || 0;
-  bot.rethink = 0.45 + Math.random() * 0.9;
+function findPathToPower(bot) {
+  return findPath(bot, (cell) => {
+    const tile = state.map[cell.y]?.[cell.x];
+    return tile === "power-range" || tile === "power-bomb";
+  }, { maxDepth: 12, avoidDanger: true });
+}
+
+function findPathToNearestEnemy(bot, enemies) {
+  if (!enemies.length) return null;
+  return findPath(bot, (cell) => enemies.some((enemy) => distance(cell.x, cell.y, Math.round(enemy.x), Math.round(enemy.y)) <= 1), {
+    maxDepth: 16,
+    avoidDanger: true,
+    score: (cell) => {
+      const nearestEnemy = nearest(cell, enemies.map((enemy) => actorCell(enemy)));
+      return nearestEnemy ? distance(cell.x, cell.y, nearestEnemy.x, nearestEnemy.y) : 0;
+    },
+  });
+}
+
+function findPathToBreakableWall(bot) {
+  return findPath(bot, (cell) => hasAdjacentBlock(cell.x, cell.y), { maxDepth: 14, avoidDanger: true });
+}
+
+function findPath(bot, goal, options = {}) {
+  const start = actorCell(bot);
+  const queue = [{ ...start, depth: 0, path: [] }];
+  const seen = new Set([`${start.x},${start.y}`]);
+  const matches = [];
+  while (queue.length) {
+    const cell = queue.shift();
+    if (goal(cell)) matches.push(cell);
+    if (cell.depth >= (options.maxDepth || 12)) continue;
+    for (const [dx, dy] of shuffledDirections()) {
+      const nx = cell.x + dx;
+      const ny = cell.y + dy;
+      const key = `${nx},${ny}`;
+      if (seen.has(key)) continue;
+      if (!canEnterCell(nx, ny, bot.id, start)) continue;
+      const danger = dangerAt(nx, ny, options.extraBomb);
+      if (danger >= 90) continue;
+      if (!options.allowFutureDanger && danger > 0) continue;
+      if (options.avoidDanger && danger > 0) continue;
+      seen.add(key);
+      queue.push({ x: nx, y: ny, depth: cell.depth + 1, path: [...cell.path, { x: nx, y: ny }] });
+    }
+  }
+  if (!matches.length) return null;
+  matches.sort((a, b) => (options.score?.(a) || a.depth) - (options.score?.(b) || b.depth));
+  return matches[0].path;
+}
+
+function canEnterCell(x, y, actorId, start) {
+  if (!inBounds(x, y)) return false;
+  const tile = state.map[y][x];
+  if (tile === "wall" || tile === "block") return false;
+  if (state.bombs.some((bomb) => bomb.x === x && bomb.y === y && !bomb.passableFor?.includes(actorId) && !(bomb.owner === actorId && start.x === x && start.y === y))) return false;
+  return !allActors().some((actor) => !actor.dead && actor.id !== actorId && Math.round(actor.x) === x && Math.round(actor.y) === y);
+}
+
+function shuffledDirections() {
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  for (let i = dirs.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [dirs[i], dirs[j]] = [dirs[j], dirs[i]];
+  }
+  return dirs;
 }
 
 function nearest(actor, candidates) {
@@ -468,7 +768,7 @@ function explodeBomb(bomb) {
       if (!inBounds(x, y) || state.map[y][x] === "wall") break;
       tiles.push({ x, y });
       if (state.map[y][x] === "block") {
-        state.map[y][x] = Math.random() < 0.34 ? "power" : "floor";
+        state.map[y][x] = rollPower();
         state.score += 25;
         break;
       }
@@ -479,6 +779,11 @@ function explodeBomb(bomb) {
     state.flames.push({ id: `flame-${state.nextId++}`, x: tile.x, y: tile.y, timer: FLAME_TIME });
   }
   damageOnFlames();
+}
+
+function rollPower() {
+  if (Math.random() >= 0.34) return "floor";
+  return Math.random() < 0.5 ? "power-range" : "power-bomb";
 }
 
 function updateFlames(dt) {
@@ -502,7 +807,7 @@ function hitPlayer(player) {
   player.invulnerable = 1.2;
   if (player.lives <= 0) {
     player.dead = true;
-    if (state.players.every((candidate) => candidate.dead)) endGame("All players are out.");
+    checkWinner();
     return;
   }
   player.x = player.spawnX;
@@ -512,7 +817,7 @@ function hitPlayer(player) {
 function killBot(bot) {
   bot.dead = true;
   state.score += 150;
-  if (state.bots.every((candidate) => candidate.dead)) endGame("Arena cleared.");
+  checkWinner();
 }
 
 function isOnFlame(x, y) {
@@ -527,10 +832,43 @@ function inBounds(x, y) {
   return x >= 0 && y >= 0 && x < W && y < H;
 }
 
-function endGame(message) {
+function checkWinner() {
+  const alive = aliveContestants();
+  if (alive.length === 1) endGame("Game over.", alive[0]);
+  else if (!state.players.some((player) => !player.dead)) endGame("All players are out.", alive[0] || null);
+  else if (!state.bots.some((bot) => !bot.dead)) endGame("Arena cleared.", bestAlivePlayer());
+}
+
+function aliveContestants() {
+  return [
+    ...state.players.filter((player) => !player.dead).map((player) => ({ type: "player", actor: player })),
+    ...state.bots.filter((bot) => !bot.dead).map((bot) => ({ type: "bot", actor: bot })),
+  ];
+}
+
+function bestAlivePlayer() {
+  const players = state.players.filter((player) => !player.dead);
+  players.sort((a, b) => b.lives - a.lives || a.slot - b.slot);
+  return players[0] ? { type: "player", actor: players[0] } : null;
+}
+
+function winnerByScore() {
+  const player = bestAlivePlayer();
+  if (player) return player;
+  return aliveContestants()[0] || null;
+}
+
+function winnerLabel(winner) {
+  if (!winner) return "Нет победителя";
+  if (winner.type === "player") return `Победитель: Игрок ${winner.actor.slot + 1}`;
+  return `Победитель: Бот ${winner.actor.slot + 1}`;
+}
+
+function endGame(message, winner = null) {
   state.running = false;
-  state.winner = message;
-  setStatus(`${message} Press Start to play again.`);
+  state.phase = "ended";
+  state.winner = winnerLabel(winner);
+  setStatus(`${message} ${state.winner}. Press Start to play again.`);
 }
 
 function togglePause() {
@@ -550,6 +888,8 @@ function setPaused(paused) {
 function render(forceTiles = false) {
   if (!state) return;
   renderHud();
+  renderStatus();
+  renderStartOverlay();
   renderTiles(forceTiles);
   renderFlames();
   renderEntities();
@@ -560,6 +900,64 @@ function renderHud() {
   els.time.textContent = formatTime(state.timeLeft);
   els.score.textContent = String(state.score || 0);
   els.lives.textContent = firstAlive ? String(firstAlive.lives) : "0";
+}
+
+function renderStatus() {
+  if (state.mode === "join" && !state.players.length) return;
+  if (state.phase === "ended") {
+    setStatus(`${state.winner}. Press Start to play again.`);
+    return;
+  }
+  if (state.phase === "waiting") {
+    setStatus(`Ready: ${readySummary()}. Press bomb action to ready.`);
+    return;
+  }
+  if (state.phase === "countdown") {
+    setStatus(`Starting in ${Math.ceil(state.countdown)}.`);
+  }
+}
+
+function readySummary() {
+  const players = state.players.filter((player) => !player.dead);
+  const ready = players.filter((player) => state.ready?.[player.id]).length;
+  return `${ready}/${players.length}`;
+}
+
+function renderStartOverlay() {
+  if (state.mode === "join" && !state.players.length) {
+    els.startOverlay.classList.add("hidden");
+    return;
+  }
+  if (state.phase === "ended") {
+    els.startOverlayTitle.textContent = state.winner || "Игра окончена";
+    els.startOverlayHint.textContent = "Нажмите Start, чтобы сыграть снова";
+    els.startOverlay.classList.remove("hidden", "countdown");
+    els.startOverlay.classList.add("ended");
+    return;
+  }
+  if (state.phase === "waiting") {
+    els.startOverlayTitle.textContent = 'Нажмите "действие" чтобы начать';
+    els.startOverlayHint.textContent = `Готовы: ${readySummary()}`;
+    els.startOverlay.classList.remove("hidden", "countdown", "ended");
+    return;
+  }
+  if (state.phase === "countdown") {
+    els.startOverlayTitle.textContent = String(Math.max(1, Math.ceil(state.countdown)));
+    els.startOverlayHint.textContent = "Старт через";
+    els.startOverlay.classList.remove("hidden");
+    els.startOverlay.classList.remove("ended");
+    els.startOverlay.classList.add("countdown");
+    return;
+  }
+  if ((state.startFlash || 0) > 0) {
+    els.startOverlayTitle.textContent = "Старт";
+    els.startOverlayHint.textContent = "";
+    els.startOverlay.classList.remove("hidden");
+    els.startOverlay.classList.remove("ended");
+    els.startOverlay.classList.add("countdown");
+    return;
+  }
+  els.startOverlay.classList.add("hidden");
 }
 
 function renderTiles(force = false) {
@@ -590,7 +988,7 @@ function renderEntities() {
   }
   for (const bot of state.bots) {
     if (bot.dead) continue;
-    const node = entityNode(bot.id, "entity bot");
+    const node = entityNode(bot.id, `entity bot bot-${Math.max(0, bot.slot)}`);
     placeNode(node, bot.x, bot.y);
     liveIds.add(bot.id);
   }
@@ -601,6 +999,14 @@ function renderFlames() {
   const liveIds = new Set();
   for (const flame of state.flames) {
     const node = flameNode(flame.id);
+    const progress = 1 - flame.timer / FLAME_TIME;
+    const life = Math.max(0, Math.min(1, progress));
+    const bloom = Math.min(1, life / 0.28);
+    const fade = life > 0.72 ? Math.max(0, 1 - (life - 0.72) / 0.28) : 1;
+    node.style.opacity = fade.toFixed(3);
+    node.style.setProperty("--scale", (0.42 + bloom * 0.58).toFixed(3));
+    node.style.setProperty("--core-scale", (1.15 - Math.min(life, 0.8) * 0.55).toFixed(3));
+    node.style.setProperty("--spin", `${((life - 0.5) * 26).toFixed(2)}deg`);
     placeNode(node, flame.x, flame.y);
     liveIds.add(flame.id);
   }
@@ -714,16 +1120,27 @@ function sanitizeSnapshot(snapshot) {
     running: snapshot.running !== false,
     paused: false,
     winner: snapshot.winner || "",
+    phase: snapshot.phase || "waiting",
+    countdown: Number(snapshot.countdown) || COUNTDOWN_SECONDS,
+    ready: snapshot.ready && typeof snapshot.ready === "object" ? snapshot.ready : {},
+    readyLocks: snapshot.readyLocks && typeof snapshot.readyLocks === "object" ? snapshot.readyLocks : {},
     elapsed: Number(snapshot.elapsed) || 0,
     score: Number(snapshot.score) || 0,
     timeLeft: Number(snapshot.timeLeft) || GAME_SECONDS,
-    map: Array.isArray(snapshot.map) ? snapshot.map : makeMap(),
+    map: Array.isArray(snapshot.map) ? sanitizeMap(snapshot.map) : makeMap(),
     bombs: Array.isArray(snapshot.bombs) ? snapshot.bombs : [],
     flames: Array.isArray(snapshot.flames) ? snapshot.flames : [],
     players: Array.isArray(snapshot.players) ? snapshot.players : makePlayers(snapshot.mode || "solo"),
     bots: Array.isArray(snapshot.bots) ? snapshot.bots : makeBots(snapshot.mode || "solo"),
     nextId: Number(snapshot.nextId) || 1,
   };
+}
+
+function sanitizeMap(map) {
+  return map.map((row) => row.map((tile) => {
+    if (tile === "power") return Math.random() < 0.5 ? "power-range" : "power-bomb";
+    return tile;
+  }));
 }
 
 function connectOnline() {
