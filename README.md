@@ -7,6 +7,7 @@ Plain JavaScript/DOM Bomberman for the 01 `make-your-game` subject.
 - Bomberman-style arena with hard walls, destructible blocks, bombs, flames, power-ups, bots, score, lives and countdown timer.
 - `requestAnimationFrame` game loop.
 - DOM rendering only: no canvas and no frontend framework.
+- Three deterministic procedural tile maps: Classic Garden, Crossroads and Stone Fortress.
 - Pause menu with continue and restart.
 - Solo mode for the audit requirements.
 - Local two-player mode on one keyboard against bots.

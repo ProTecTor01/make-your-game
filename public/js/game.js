@@ -9,6 +9,7 @@ const ACTOR_GAP = 0.72;
 const BOT_LOOKAHEAD = 8;
 const COUNTDOWN_SECONDS = 3;
 const SCORE_PAGE_SIZE = 5;
+const VALID_TILES = new Set(["floor", "wall", "block", "power-range", "power-bomb"]);
 const SPAWNS = [
   { x: 1, y: 1 },
   { x: W - 2, y: H - 2 },
@@ -26,18 +27,21 @@ const TILE_MAPS = [
   {
     id: "classic",
     name: "Classic Garden",
+    seed: 173,
     blockRate: 0.42,
     softPattern: (x, y) => (x + y) % 5 !== 0,
   },
   {
     id: "crossroads",
     name: "Crossroads",
+    seed: 419,
     blockRate: 0.34,
     softPattern: (x, y) => x !== Math.floor(W / 2) && y !== Math.floor(H / 2),
   },
   {
     id: "fortress",
     name: "Stone Fortress",
+    seed: 761,
     blockRate: 0.48,
     softPattern: (x, y) => !(x > 4 && x < W - 5 && y > 3 && y < H - 4) || (x + y) % 3 === 0,
   },
@@ -151,9 +155,19 @@ let controls = loadControls();
 let bindingTarget = null;
 let scores = [];
 let scorePageIndex = 0;
+let tilePx = 0;
+const renderCache = {
+  time: "",
+  score: "",
+  lives: "",
+  boardClass: "",
+  scoreRowsKey: "",
+  scorePage: "",
+};
 
 function boot() {
   buildTiles();
+  initTileMeasurement();
   hydrateBindingButtons();
   bindEvents();
   renderControlBindings();
@@ -215,10 +229,25 @@ function buildTiles() {
   for (let i = 0; i < W * H; i++) {
     const node = document.createElement("div");
     node.className = "tile";
+    node.dataset.col = String(i % W);
+    node.dataset.row = String(Math.floor(i / W));
     fragment.appendChild(node);
     tileNodes.push(node);
   }
   els.tiles.appendChild(fragment);
+}
+
+function initTileMeasurement() {
+  measureTile();
+  if ("ResizeObserver" in window) {
+    new ResizeObserver(measureTile).observe(els.board);
+  } else {
+    window.addEventListener("resize", measureTile);
+  }
+}
+
+function measureTile() {
+  tilePx = els.board.getBoundingClientRect().width / W;
 }
 
 function startGame(mode = "solo", restored = null) {
@@ -258,7 +287,8 @@ function startGame(mode = "solo", restored = null) {
     bots: makeBots(mode),
     nextId: 1,
   };
-  state.tileMap = createTileMapData(state.map);
+  state.tileMap = createTileMapData(state.map, state.mapId);
+  state.tilesDirty = true;
   els.mode.value = state.mode;
   els.mapSelect.value = state.mapId || TILE_MAPS[0].id;
   els.mapSelect.disabled = storyMode;
@@ -291,6 +321,8 @@ function emptyJoinState() {
     score: 0,
     timeLeft: GAME_SECONDS,
     map: makeMap(els.mapSelect.value || TILE_MAPS[0].id),
+    tileMap: null,
+    tilesDirty: true,
     bombs: [],
     flames: [],
     players: [],
@@ -315,7 +347,7 @@ function makeMap(mapId = TILE_MAPS[0].id) {
     for (let x = 0; x < W; x++) {
       const hardWall = !isSpawnSafeTile(x, y) && (x === 0 || y === 0 || x === W - 1 || y === H - 1 || (x % 2 === 0 && y % 2 === 0));
       const nearSpawn = isSpawnSafeTile(x, y);
-      const softBlock = !nearSpawn && tileMap.softPattern(x, y) && Math.random() < tileMap.blockRate;
+      const softBlock = !nearSpawn && tileMap.softPattern(x, y) && seededNoise(tileMap.seed, x, y) < tileMap.blockRate;
       row.push(hardWall ? "wall" : (softBlock ? "block" : "floor"));
     }
     map.push(row);
@@ -327,20 +359,33 @@ function tileMapById(id) {
   return TILE_MAPS.find((tileMap) => tileMap.id === id) || TILE_MAPS[0];
 }
 
-function createTileMapData(map) {
+function seededNoise(seed, x, y) {
+  let value = seed + x * 374761393 + y * 668265263;
+  value = (value ^ (value >>> 13)) * 1274126177;
+  value = (value ^ (value >>> 16)) >>> 0;
+  return value / 4294967295;
+}
+
+function createTileMapData(map, mapId = TILE_MAPS[0].id) {
+  const definition = tileMapById(mapId);
+  const rows = map.map((row) => row.slice());
   return {
+    id: definition.id,
+    name: definition.name,
     columns: W,
-    rows: H,
+    rowCount: H,
+    rows,
     size: W * H,
-    tiles: map.flat(),
+    tiles: rows.flat(),
     getTile(col, row) {
-      return this.tiles[row * this.columns + col];
+      return this.rows[row]?.[col] || "floor";
     },
   };
 }
 
 function syncTileMap() {
-  state.tileMap = createTileMapData(state.map);
+  state.tileMap = createTileMapData(state.map, state.mapId);
+  state.tilesDirty = true;
 }
 
 function isSpawnSafeTile(x, y) {
@@ -1108,10 +1153,15 @@ function render(forceTiles = false) {
 
 function renderHud() {
   const firstAlive = state.players.find((player) => !player.dead) || state.players[0];
-  els.time.textContent = formatTime(state.timeLeft);
-  els.score.textContent = String(state.score || 0);
-  els.lives.textContent = firstAlive ? String(firstAlive.lives) : "0";
-  els.board.className = `board map-${state.mapId || TILE_MAPS[0].id}`;
+  setTextIfChanged(els.time, "time", formatTime(state.timeLeft));
+  setTextIfChanged(els.score, "score", String(state.score || 0));
+  setTextIfChanged(els.lives, "lives", firstAlive ? String(firstAlive.lives) : "0");
+  const boardClass = `board map-${state.mapId || TILE_MAPS[0].id}`;
+  if (renderCache.boardClass !== boardClass) {
+    els.board.className = boardClass;
+    renderCache.boardClass = boardClass;
+    measureTile();
+  }
 }
 
 function renderStory() {
@@ -1195,14 +1245,19 @@ function renderStartOverlay() {
 }
 
 function renderTiles(force = false) {
+  if (!force && !state.tilesDirty) return;
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const node = tileNodes[y * W + x];
       const tile = state.tileMap?.getTile ? state.tileMap.getTile(x, y) : state.map[y][x];
       const className = `tile ${tile === "floor" ? "" : tile}`.trim();
-      if (force || node.className !== className) node.className = className;
+      if (force || node.className !== className) {
+        node.className = className;
+        node.dataset.tile = tile;
+      }
     }
   }
+  state.tilesDirty = false;
 }
 
 function renderEntities() {
@@ -1270,8 +1325,9 @@ function flameNode(id) {
 }
 
 function placeNode(node, x, y) {
-  const tile = els.board.clientWidth / W;
-  node.style.transform = `translate3d(${x * tile}px, ${y * tile}px, 0)`;
+  if (!tilePx) measureTile();
+  const transform = `translate3d(${x * tilePx}px, ${y * tilePx}px, 0)`;
+  if (node.style.transform !== transform) node.style.transform = transform;
 }
 
 function pruneNodes(nodes, liveIds) {
@@ -1354,12 +1410,20 @@ function renderScores() {
   scorePageIndex = clampScorePage(scorePageIndex);
   const start = scorePageIndex * SCORE_PAGE_SIZE;
   const page = scores.slice(start, start + SCORE_PAGE_SIZE);
-  els.scoreRows.innerHTML = page.length ? page.map((entry) => (
-    `<tr><td>${ordinal(entry.rank)}</td><td>${escapeHtml(entry.name)}</td><td>${entry.score}</td><td>${escapeHtml(entry.time)}</td></tr>`
-  )).join("") : '<tr><td colspan="4">No scores yet</td></tr>';
-  els.scorePage.textContent = `Page ${scorePageIndex + 1}/${totalPages}`;
-  els.scorePrev.disabled = scorePageIndex <= 0;
-  els.scoreNext.disabled = scorePageIndex >= totalPages - 1;
+  const rowsKey = JSON.stringify(page);
+  if (renderCache.scoreRowsKey !== rowsKey) {
+    els.scoreRows.innerHTML = page.length ? page.map((entry) => (
+      `<tr><td>${ordinal(entry.rank)}</td><td>${escapeHtml(entry.name)}</td><td>${entry.score}</td><td>${escapeHtml(entry.time)}</td></tr>`
+    )).join("") : '<tr><td colspan="4">No scores yet</td></tr>';
+    renderCache.scoreRowsKey = rowsKey;
+  }
+  const pageText = `Page ${scorePageIndex + 1}/${totalPages}`;
+  if (renderCache.scorePage !== pageText) {
+    els.scorePage.textContent = pageText;
+    renderCache.scorePage = pageText;
+  }
+  setDisabledIfChanged(els.scorePrev, scorePageIndex <= 0);
+  setDisabledIfChanged(els.scoreNext, scorePageIndex >= totalPages - 1);
 }
 
 function changeScorePage(delta) {
@@ -1455,21 +1519,26 @@ function sanitizeSnapshot(snapshot) {
     elapsed: Number(snapshot.elapsed) || 0,
     score: Number(snapshot.score) || 0,
     timeLeft: Number(snapshot.timeLeft) || GAME_SECONDS,
-    map: Array.isArray(snapshot.map) ? sanitizeMap(snapshot.map) : makeMap(tileMapById(snapshot.mapId).id),
+    map: Array.isArray(snapshot.map) ? sanitizeMap(snapshot.map, tileMapById(snapshot.mapId).id) : makeMap(tileMapById(snapshot.mapId).id),
     bombs: Array.isArray(snapshot.bombs) ? snapshot.bombs : [],
     flames: Array.isArray(snapshot.flames) ? snapshot.flames : [],
     players: Array.isArray(snapshot.players) ? snapshot.players : makePlayers(snapshot.mode || "solo"),
     bots: Array.isArray(snapshot.bots) ? snapshot.bots : makeBots(snapshot.mode || "solo"),
     nextId: Number(snapshot.nextId) || 1,
   };
-  sanitized.tileMap = createTileMapData(sanitized.map);
+  sanitized.tileMap = createTileMapData(sanitized.map, sanitized.mapId);
+  sanitized.tilesDirty = true;
   return sanitized;
 }
 
-function sanitizeMap(map) {
-  return map.map((row) => row.map((tile) => {
-    if (tile === "power") return Math.random() < 0.5 ? "power-range" : "power-bomb";
-    return tile;
+function sanitizeMap(map, mapId = TILE_MAPS[0].id) {
+  if (map.length !== H || map.some((row) => !Array.isArray(row) || row.length !== W)) {
+    return makeMap(mapId);
+  }
+  const tileMap = tileMapById(mapId);
+  return map.map((row, y) => row.map((tile, x) => {
+    if (tile === "power") return seededNoise(tileMap.seed + 31, x, y) < 0.5 ? "power-range" : "power-bomb";
+    return VALID_TILES.has(tile) ? tile : "floor";
   }));
 }
 
@@ -1588,7 +1657,17 @@ function maybeBroadcastState() {
 }
 
 function setStatus(text) {
-  els.status.textContent = text;
+  if (els.status.textContent !== text) els.status.textContent = text;
+}
+
+function setTextIfChanged(node, cacheKey, text) {
+  if (renderCache[cacheKey] === text) return;
+  node.textContent = text;
+  renderCache[cacheKey] = text;
+}
+
+function setDisabledIfChanged(node, disabled) {
+  if (node.disabled !== disabled) node.disabled = disabled;
 }
 
 function loadControls() {
