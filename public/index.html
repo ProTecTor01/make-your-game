@@ -27,9 +27,19 @@
             <label for="mode">Mode</label>
             <select id="mode">
               <option value="solo">Solo</option>
+              <option value="story">Story</option>
               <option value="duo">Local Duo</option>
               <option value="host">Online Host</option>
               <option value="join">Online Join</option>
+            </select>
+          </div>
+
+          <div class="group">
+            <label for="mapSelect">Map</label>
+            <select id="mapSelect">
+              <option value="classic">Classic Garden</option>
+              <option value="crossroads">Crossroads</option>
+              <option value="fortress">Stone Fortress</option>
             </select>
           </div>
 
@@ -100,6 +110,39 @@
             </div>
           </div>
 
+          <div class="story-panel">
+            <strong>Story</strong>
+            <p id="storyText">Clear the Blast Grid and prove who controls the arena.</p>
+          </div>
+
+          <div class="score-panel">
+            <div class="score-head">
+              <strong>Scoreboard</strong>
+              <span id="scorePage">Page 1/1</span>
+            </div>
+            <form id="scoreForm" class="score-form hidden">
+              <label for="scoreName">Name</label>
+              <input id="scoreName" maxlength="18" value="Player" autocomplete="off">
+              <button id="submitScore" type="submit">Submit score</button>
+              <p id="scorePercentile"></p>
+            </form>
+            <table class="score-table">
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Name</th>
+                  <th>Score</th>
+                  <th>Time</th>
+                </tr>
+              </thead>
+              <tbody id="scoreRows"></tbody>
+            </table>
+            <div class="score-nav">
+              <button id="scorePrev" type="button">Prev</button>
+              <button id="scoreNext" type="button">Next</button>
+            </div>
+          </div>
+
           <p id="status" class="status">Ready</p>
         </aside>
 
@@ -109,8 +152,8 @@
             <div id="flames" class="flames"></div>
             <div id="entities" class="entities"></div>
             <div id="startOverlay" class="start-overlay hidden" aria-live="polite">
-              <strong id="startOverlayTitle">Нажмите "действие" чтобы начать</strong>
-              <span id="startOverlayHint">Ожидание игроков</span>
+              <strong id="startOverlayTitle">Press action to begin</strong>
+              <span id="startOverlayHint">Waiting for players</span>
             </div>
           </div>
           <div id="pauseMenu" class="pause-menu hidden">
@@ -124,6 +167,6 @@
       </section>
     </main>
 
-    <script type="module" src="js/game.js?v=11"></script>
+    <script type="module" src="js/game.js?v=14"></script>
   </body>
 </html>

@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Player11",
+    "rank": 1,
+    "score": 3725,
+    "time": "00:26",
+    "mode": "story",
+    "map": "Stone Fortress",
+    "createdAt": "2026-06-15T05:01:38Z"
+  },
+  {
+    "name": "Player1",
+    "rank": 2,
+    "score": 700,
+    "time": "00:06",
+    "mode": "solo",
+    "map": "Crossroads",
+    "createdAt": "2026-06-15T04:43:19Z"
+  }
+]

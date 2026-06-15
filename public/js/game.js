@@ -8,6 +8,7 @@ const ACTOR_RADIUS = 0.39;
 const ACTOR_GAP = 0.72;
 const BOT_LOOKAHEAD = 8;
 const COUNTDOWN_SECONDS = 3;
+const SCORE_PAGE_SIZE = 5;
 const SPAWNS = [
   { x: 1, y: 1 },
   { x: W - 2, y: H - 2 },
@@ -21,6 +22,47 @@ const SPAWN_CLEAR_TILES = [
   [{ x: 1, y: H - 2 }, { x: 2, y: H - 2 }, { x: 1, y: H - 3 }],
 ];
 const SKINS = ["p1", "p2", "p3", "p4"];
+const TILE_MAPS = [
+  {
+    id: "classic",
+    name: "Classic Garden",
+    blockRate: 0.42,
+    softPattern: (x, y) => (x + y) % 5 !== 0,
+  },
+  {
+    id: "crossroads",
+    name: "Crossroads",
+    blockRate: 0.34,
+    softPattern: (x, y) => x !== Math.floor(W / 2) && y !== Math.floor(H / 2),
+  },
+  {
+    id: "fortress",
+    name: "Stone Fortress",
+    blockRate: 0.48,
+    softPattern: (x, y) => !(x > 4 && x < W - 5 && y > 3 && y < H - 4) || (x + y) % 3 === 0,
+  },
+];
+const STORY_LEVELS = [
+  {
+    mapId: "classic",
+    title: "Chapter 1: The Locked Garden",
+    intro: "The Blast Grid wakes under old vines. Break the first barricades and find the path through the garden.",
+    complete: "The garden gate collapses behind you. Past the smoke, a crossroads marker points toward a louder arena.",
+  },
+  {
+    mapId: "crossroads",
+    title: "Chapter 2: The Burning Crossroads",
+    intro: "Four roads meet under falling sparks. Rivals move faster here, and every lane can become a trap.",
+    complete: "The crossroads fall silent. A stone fortress opens in the distance, waiting for the final fuse.",
+  },
+  {
+    mapId: "fortress",
+    title: "Chapter 3: The Stone Fortress",
+    intro: "The final walls are heavier, but every crack remembers your explosions. Clear the fortress and end the story.",
+    complete: "The fortress breaks. The Blast Grid belongs to the last bomber standing.",
+  },
+];
+const STORY_DEFEAT = "The smoke clears without you. The grid remembers the attempt, but not as a victory.";
 const CONTROL_STORAGE_KEY = "blast-grid-controls";
 const CONTROL_ACTIONS = ["up", "down", "left", "right", "bomb"];
 const DEFAULT_CONTROLS = {
@@ -64,8 +106,18 @@ const els = {
   lives: document.querySelector("#lives"),
   fps: document.querySelector("#fps"),
   mode: document.querySelector("#mode"),
+  mapSelect: document.querySelector("#mapSelect"),
   room: document.querySelector("#room"),
   status: document.querySelector("#status"),
+  storyText: document.querySelector("#storyText"),
+  scoreForm: document.querySelector("#scoreForm"),
+  scoreName: document.querySelector("#scoreName"),
+  submitScore: document.querySelector("#submitScore"),
+  scorePercentile: document.querySelector("#scorePercentile"),
+  scoreRows: document.querySelector("#scoreRows"),
+  scorePage: document.querySelector("#scorePage"),
+  scorePrev: document.querySelector("#scorePrev"),
+  scoreNext: document.querySelector("#scoreNext"),
   startOverlay: document.querySelector("#startOverlay"),
   startOverlayTitle: document.querySelector("#startOverlayTitle"),
   startOverlayHint: document.querySelector("#startOverlayHint"),
@@ -97,6 +149,8 @@ let state = null;
 let lastSnapshot = 0;
 let controls = loadControls();
 let bindingTarget = null;
+let scores = [];
+let scorePageIndex = 0;
 
 function boot() {
   buildTiles();
@@ -104,6 +158,7 @@ function boot() {
   bindEvents();
   renderControlBindings();
   startGame("solo");
+  loadScores();
   requestAnimationFrame(loop);
 }
 
@@ -137,6 +192,12 @@ function bindEvents() {
   els.load.addEventListener("click", loadGame);
   els.join.addEventListener("click", connectOnline);
   els.resetControls.addEventListener("click", resetControls);
+  els.mapSelect.addEventListener("change", () => {
+    if (!state || state.phase === "waiting" || state.phase === "ended") startGame(els.mode.value);
+  });
+  els.scoreForm.addEventListener("submit", submitScore);
+  els.scorePrev.addEventListener("click", () => changeScorePage(-1));
+  els.scoreNext.addEventListener("click", () => changeScorePage(1));
   for (const button of els.bindButtons) {
     button.addEventListener("click", () => startBinding(button.dataset.player, button.dataset.action));
   }
@@ -161,8 +222,13 @@ function buildTiles() {
 }
 
 function startGame(mode = "solo", restored = null) {
+  const storyMode = mode === "story";
+  const rawStoryLevel = Number(restored?.storyLevel) || 0;
+  const storyLevel = Math.max(0, Math.min(STORY_LEVELS.length - 1, rawStoryLevel));
+  const mapId = restored?.mapId || (storyMode ? STORY_LEVELS[storyLevel].mapId : els.mapSelect.value) || TILE_MAPS[0].id;
   if (mode === "join" && !restored) {
     state = emptyJoinState();
+    els.mapSelect.disabled = false;
     render();
     setStatus("Connected players use WASD and Space.");
     return;
@@ -173,21 +239,32 @@ function startGame(mode = "solo", restored = null) {
     running: true,
     paused: false,
     winner: "",
-    phase: "waiting",
+    phase: storyMode ? "story" : "waiting",
     countdown: COUNTDOWN_SECONDS,
     ready: {},
     readyLocks: {},
+    mapId,
+    storyLevel,
+    storyStage: storyMode ? "intro" : "",
+    storyLock: false,
+    scoreSubmitted: false,
     elapsed: 0,
     score: 0,
     timeLeft: GAME_SECONDS,
-    map: makeMap(),
+    map: makeMap(mapId),
     bombs: [],
     flames: [],
     players: makePlayers(mode),
     bots: makeBots(mode),
     nextId: 1,
   };
+  state.tileMap = createTileMapData(state.map);
   els.mode.value = state.mode;
+  els.mapSelect.value = state.mapId || TILE_MAPS[0].id;
+  els.mapSelect.disabled = storyMode;
+  els.scoreForm.classList.add("hidden");
+  els.submitScore.disabled = false;
+  els.scorePercentile.textContent = "";
   remoteInputs.clear();
   peerSlots.clear();
   setPaused(false);
@@ -205,10 +282,15 @@ function emptyJoinState() {
     countdown: COUNTDOWN_SECONDS,
     ready: {},
     readyLocks: {},
+    mapId: els.mapSelect.value || TILE_MAPS[0].id,
+    storyLevel: 0,
+    storyStage: "",
+    storyLock: false,
+    scoreSubmitted: false,
     elapsed: 0,
     score: 0,
     timeLeft: GAME_SECONDS,
-    map: makeMap(),
+    map: makeMap(els.mapSelect.value || TILE_MAPS[0].id),
     bombs: [],
     flames: [],
     players: [],
@@ -218,24 +300,47 @@ function emptyJoinState() {
 }
 
 function statusForMode(mode) {
+  if (mode === "story") return "Story: read each chapter, press bomb action to continue.";
   if (mode === "duo") return "Local Duo: P1 WASD + Space, P2 arrows + Enter.";
   if (mode === "host") return "Online host: up to 4 total players; empty slots are bots.";
   if (mode === "join") return "Online join: connect and use WASD + Space.";
   return "Solo: move with WASD, place bombs with Space.";
 }
 
-function makeMap() {
+function makeMap(mapId = TILE_MAPS[0].id) {
+  const tileMap = tileMapById(mapId);
   const map = [];
   for (let y = 0; y < H; y++) {
     const row = [];
     for (let x = 0; x < W; x++) {
       const hardWall = !isSpawnSafeTile(x, y) && (x === 0 || y === 0 || x === W - 1 || y === H - 1 || (x % 2 === 0 && y % 2 === 0));
       const nearSpawn = isSpawnSafeTile(x, y);
-      row.push(hardWall ? "wall" : (!nearSpawn && Math.random() < 0.42 ? "block" : "floor"));
+      const softBlock = !nearSpawn && tileMap.softPattern(x, y) && Math.random() < tileMap.blockRate;
+      row.push(hardWall ? "wall" : (softBlock ? "block" : "floor"));
     }
     map.push(row);
   }
   return map;
+}
+
+function tileMapById(id) {
+  return TILE_MAPS.find((tileMap) => tileMap.id === id) || TILE_MAPS[0];
+}
+
+function createTileMapData(map) {
+  return {
+    columns: W,
+    rows: H,
+    size: W * H,
+    tiles: map.flat(),
+    getTile(col, row) {
+      return this.tiles[row * this.columns + col];
+    },
+  };
+}
+
+function syncTileMap() {
+  state.tileMap = createTileMapData(state.map);
 }
 
 function isSpawnSafeTile(x, y) {
@@ -319,6 +424,11 @@ function loop(now) {
 }
 
 function update(dt) {
+  if (state.phase === "story") {
+    updateStoryInterlude();
+    maybeBroadcastState();
+    return;
+  }
   if (state.phase !== "play") {
     updateReadyPhase(dt);
     maybeBroadcastState();
@@ -340,6 +450,17 @@ function update(dt) {
   state.startFlash = Math.max(0, (state.startFlash || 0) - dt);
   checkWinner();
   maybeBroadcastState();
+}
+
+function updateStoryInterlude() {
+  const player = state.players.find((item) => !item.remote) || state.players[0];
+  if (!player) return;
+  const input = inputForPlayer(player);
+  if (input.bomb && !state.storyLock) {
+    state.storyLock = true;
+    beginStoryLevel();
+  }
+  if (!input.bomb) state.storyLock = false;
 }
 
 function updateReadyPhase(dt) {
@@ -369,6 +490,34 @@ function updateReadyInputs() {
 function allPlayersReady() {
   const activePlayers = state.players.filter((player) => !player.dead);
   return activePlayers.length > 0 && activePlayers.every((player) => state.ready?.[player.id]);
+}
+
+function beginStoryLevel() {
+  const level = STORY_LEVELS[state.storyLevel] || STORY_LEVELS[0];
+  const keptPlayer = state.players[0];
+  const keptScore = state.score || 0;
+  state.mapId = level.mapId;
+  state.map = makeMap(level.mapId);
+  syncTileMap();
+  state.bombs = [];
+  state.flames = [];
+  state.players = [makePlayer("p1", 0, false)];
+  if (keptPlayer) {
+    state.players[0].lives = keptPlayer.lives;
+    state.players[0].bombs = keptPlayer.bombs;
+    state.players[0].range = keptPlayer.range;
+  }
+  state.bots = makeBots("story");
+  state.ready = {};
+  state.readyLocks = {};
+  state.phase = "waiting";
+  state.countdown = COUNTDOWN_SECONDS;
+  state.score = keptScore;
+  state.elapsed = 0;
+  state.timeLeft = GAME_SECONDS;
+  state.storyStage = "level";
+  els.mapSelect.value = state.mapId;
+  render(true);
 }
 
 function updatePlayers(dt) {
@@ -506,6 +655,7 @@ function pickupPower(player) {
   const power = state.map[y]?.[x];
   if (power !== "power-range" && power !== "power-bomb") return;
   state.map[y][x] = "floor";
+  syncTileMap();
   if (power === "power-range") player.range += 1;
   else player.bombs += 1;
   state.score += 75;
@@ -801,6 +951,7 @@ function explodeBomb(bomb) {
       tiles.push({ x, y });
       if (state.map[y][x] === "block") {
         state.map[y][x] = rollPower();
+        syncTileMap();
         state.score += 25;
         break;
       }
@@ -867,6 +1018,11 @@ function inBounds(x, y) {
 function checkWinner() {
   const alive = aliveContestants();
   const alivePlayers = state.players.filter((player) => !player.dead);
+  if (state.mode === "story") {
+    if (!alivePlayers.length) endGame("Story failed.", null);
+    else if (!state.bots.some((bot) => !bot.dead)) completeStoryLevel();
+    return;
+  }
   if (alive.length === 1) endGame("Game over.", alive[0]);
   else if (!state.players.some((player) => !player.dead)) endGame("All players are out.", alive[0] || null);
   else if (!state.bots.some((bot) => !bot.dead) && alivePlayers.length === 1) endGame("Arena cleared.", { type: "player", actor: alivePlayers[0] });
@@ -892,15 +1048,35 @@ function winnerByScore() {
 }
 
 function winnerLabel(winner) {
-  if (!winner) return "Нет победителя";
-  if (winner.type === "player") return `Победитель: Игрок ${winner.actor.slot + 1}`;
-  return `Победитель: Бот ${winner.actor.slot + 1}`;
+  if (!winner) return "No winner";
+  if (winner.type === "player") return `Winner: Player ${winner.actor.slot + 1}`;
+  return `Winner: Bot ${winner.actor.slot + 1}`;
+}
+
+function completeStoryLevel() {
+  const currentLevel = state.storyLevel;
+  if (currentLevel >= STORY_LEVELS.length - 1) {
+    endGame("Story complete.", { type: "player", actor: state.players[0] });
+    return;
+  }
+  state.storyStage = "complete";
+  state.storyLevel = currentLevel + 1;
+  state.phase = "story";
+  state.bombs = [];
+  state.flames = [];
+  state.ready = {};
+  state.readyLocks = {};
+  state.storyLock = true;
+  setStatus(`Level ${currentLevel + 1} cleared. Press action for the next chapter.`);
 }
 
 function endGame(message, winner = null) {
   state.running = false;
   state.phase = "ended";
   state.winner = winnerLabel(winner);
+  state.storyStage = winner?.type === "player" ? "victory" : "defeat";
+  state.scoreSubmitted = false;
+  els.scoreForm.classList.remove("hidden");
   setStatus(`${message} ${state.winner}. Press Start to play again.`);
 }
 
@@ -922,7 +1098,9 @@ function render(forceTiles = false) {
   if (!state) return;
   renderHud();
   renderStatus();
+  renderStory();
   renderStartOverlay();
+  renderScores();
   renderTiles(forceTiles);
   renderFlames();
   renderEntities();
@@ -933,6 +1111,21 @@ function renderHud() {
   els.time.textContent = formatTime(state.timeLeft);
   els.score.textContent = String(state.score || 0);
   els.lives.textContent = firstAlive ? String(firstAlive.lives) : "0";
+  els.board.className = `board map-${state.mapId || TILE_MAPS[0].id}`;
+}
+
+function renderStory() {
+  els.storyText.closest(".story-panel").classList.toggle("hidden", state.mode !== "story");
+  if (state.mode !== "story") return;
+  const level = STORY_LEVELS[state.storyLevel] || STORY_LEVELS[STORY_LEVELS.length - 1];
+  if (state.phase === "ended") {
+    els.storyText.textContent = state.winner?.startsWith("Winner: Player") ? level.complete : STORY_DEFEAT;
+  } else if (state.storyStage === "complete") {
+    const previous = STORY_LEVELS[Math.max(0, state.storyLevel - 1)];
+    els.storyText.textContent = previous.complete;
+  } else {
+    els.storyText.textContent = level.intro;
+  }
 }
 
 function renderStatus() {
@@ -962,28 +1155,36 @@ function renderStartOverlay() {
     return;
   }
   if (state.phase === "ended") {
-    els.startOverlayTitle.textContent = state.winner || "Игра окончена";
-    els.startOverlayHint.textContent = "Нажмите Start, чтобы сыграть снова";
+    els.startOverlayTitle.textContent = state.winner || "Game over";
+    els.startOverlayHint.textContent = state.mode === "story" ? els.storyText.textContent : "Press Start to play again";
     els.startOverlay.classList.remove("hidden", "countdown");
     els.startOverlay.classList.add("ended");
     return;
   }
+  if (state.phase === "story") {
+    const level = STORY_LEVELS[state.storyLevel] || STORY_LEVELS[0];
+    const previous = STORY_LEVELS[Math.max(0, state.storyLevel - 1)];
+    els.startOverlayTitle.textContent = state.storyStage === "complete" ? previous.title : level.title;
+    els.startOverlayHint.textContent = `${els.storyText.textContent} Press action to continue.`;
+    els.startOverlay.classList.remove("hidden", "countdown", "ended");
+    return;
+  }
   if (state.phase === "waiting") {
-    els.startOverlayTitle.textContent = 'Нажмите "действие" чтобы начать';
-    els.startOverlayHint.textContent = `Готовы: ${readySummary()}`;
+    els.startOverlayTitle.textContent = "Press action to begin";
+    els.startOverlayHint.textContent = `Ready: ${readySummary()}`;
     els.startOverlay.classList.remove("hidden", "countdown", "ended");
     return;
   }
   if (state.phase === "countdown") {
     els.startOverlayTitle.textContent = String(Math.max(1, Math.ceil(state.countdown)));
-    els.startOverlayHint.textContent = "Старт через";
+    els.startOverlayHint.textContent = "Starting in";
     els.startOverlay.classList.remove("hidden");
     els.startOverlay.classList.remove("ended");
     els.startOverlay.classList.add("countdown");
     return;
   }
   if ((state.startFlash || 0) > 0) {
-    els.startOverlayTitle.textContent = "Старт";
+    els.startOverlayTitle.textContent = "Start";
     els.startOverlayHint.textContent = "";
     els.startOverlay.classList.remove("hidden");
     els.startOverlay.classList.remove("ended");
@@ -997,7 +1198,7 @@ function renderTiles(force = false) {
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const node = tileNodes[y * W + x];
-      const tile = state.map[y][x];
+      const tile = state.tileMap?.getTile ? state.tileMap.getTile(x, y) : state.map[y][x];
       const className = `tile ${tile === "floor" ? "" : tile}`.trim();
       if (force || node.className !== className) node.className = className;
     }
@@ -1099,6 +1300,95 @@ function updateFps(dt) {
   }
 }
 
+async function loadScores() {
+  try {
+    const response = await fetch("/api/scores");
+    scores = response.ok ? await response.json() : [];
+  } catch {
+    scores = [];
+  }
+  scorePageIndex = clampScorePage(scorePageIndex);
+  renderScores();
+}
+
+async function submitScore(event) {
+  event.preventDefault();
+  if (!state || state.scoreSubmitted) return;
+  const name = (els.scoreName.value || "Player").trim() || "Player";
+  const entry = {
+    name,
+    score: Math.max(0, Math.round(state.score || 0)),
+    time: formatTime(state.elapsed || 0),
+    mode: state.mode,
+    map: tileMapById(state.mapId).name,
+  };
+  try {
+    const response = await fetch("/api/scores", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(entry),
+    });
+    if (response.ok) {
+      scores = await response.json();
+      state.scoreSubmitted = true;
+      els.submitScore.disabled = true;
+      showSubmittedScore(name, entry.score, entry.time);
+    }
+  } catch {
+    setStatus("Score submit failed.");
+  }
+  renderScores();
+}
+
+function showSubmittedScore(name, score, time) {
+  const match = scores.find((entry) => entry.name === name && entry.score === score && entry.time === time);
+  if (!match) return;
+  const percentile = Math.max(1, Math.ceil((match.rank / Math.max(1, scores.length)) * 100));
+  scorePageIndex = Math.floor((match.rank - 1) / SCORE_PAGE_SIZE);
+  els.scorePercentile.textContent = `Congrats ${name}, top ${percentile}%, position ${ordinal(match.rank)}.`;
+}
+
+function renderScores() {
+  if (!els.scoreRows) return;
+  const totalPages = Math.max(1, Math.ceil(scores.length / SCORE_PAGE_SIZE));
+  scorePageIndex = clampScorePage(scorePageIndex);
+  const start = scorePageIndex * SCORE_PAGE_SIZE;
+  const page = scores.slice(start, start + SCORE_PAGE_SIZE);
+  els.scoreRows.innerHTML = page.length ? page.map((entry) => (
+    `<tr><td>${ordinal(entry.rank)}</td><td>${escapeHtml(entry.name)}</td><td>${entry.score}</td><td>${escapeHtml(entry.time)}</td></tr>`
+  )).join("") : '<tr><td colspan="4">No scores yet</td></tr>';
+  els.scorePage.textContent = `Page ${scorePageIndex + 1}/${totalPages}`;
+  els.scorePrev.disabled = scorePageIndex <= 0;
+  els.scoreNext.disabled = scorePageIndex >= totalPages - 1;
+}
+
+function changeScorePage(delta) {
+  scorePageIndex = clampScorePage(scorePageIndex + delta);
+  renderScores();
+}
+
+function clampScorePage(page) {
+  const totalPages = Math.max(1, Math.ceil(scores.length / SCORE_PAGE_SIZE));
+  return Math.max(0, Math.min(totalPages - 1, page));
+}
+
+function ordinal(value) {
+  const suffix = value % 10 === 1 && value % 100 !== 11 ? "st" :
+    value % 10 === 2 && value % 100 !== 12 ? "nd" :
+      value % 10 === 3 && value % 100 !== 13 ? "rd" : "th";
+  return `${value}${suffix}`;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[char]);
+}
+
 async function saveGame() {
   if (!state || state.mode === "join") {
     setStatus("Only the host or local game can be saved.");
@@ -1148,7 +1438,7 @@ function createSnapshot() {
 }
 
 function sanitizeSnapshot(snapshot) {
-  return {
+  const sanitized = {
     mode: snapshot.mode || "solo",
     running: snapshot.running !== false,
     paused: false,
@@ -1157,16 +1447,23 @@ function sanitizeSnapshot(snapshot) {
     countdown: Number(snapshot.countdown) || COUNTDOWN_SECONDS,
     ready: snapshot.ready && typeof snapshot.ready === "object" ? snapshot.ready : {},
     readyLocks: snapshot.readyLocks && typeof snapshot.readyLocks === "object" ? snapshot.readyLocks : {},
+    mapId: tileMapById(snapshot.mapId).id,
+    storyLevel: Number(snapshot.storyLevel) || 0,
+    storyStage: snapshot.storyStage || "intro",
+    storyLock: Boolean(snapshot.storyLock),
+    scoreSubmitted: Boolean(snapshot.scoreSubmitted),
     elapsed: Number(snapshot.elapsed) || 0,
     score: Number(snapshot.score) || 0,
     timeLeft: Number(snapshot.timeLeft) || GAME_SECONDS,
-    map: Array.isArray(snapshot.map) ? sanitizeMap(snapshot.map) : makeMap(),
+    map: Array.isArray(snapshot.map) ? sanitizeMap(snapshot.map) : makeMap(tileMapById(snapshot.mapId).id),
     bombs: Array.isArray(snapshot.bombs) ? snapshot.bombs : [],
     flames: Array.isArray(snapshot.flames) ? snapshot.flames : [],
     players: Array.isArray(snapshot.players) ? snapshot.players : makePlayers(snapshot.mode || "solo"),
     bots: Array.isArray(snapshot.bots) ? snapshot.bots : makeBots(snapshot.mode || "solo"),
     nextId: Number(snapshot.nextId) || 1,
   };
+  sanitized.tileMap = createTileMapData(sanitized.map);
+  return sanitized;
 }
 
 function sanitizeMap(map) {

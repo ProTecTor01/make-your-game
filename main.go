@@ -21,12 +21,23 @@ import (
 )
 
 const savePath = "data/save.json"
+const scoresPath = "data/scores.json"
 
 type message struct {
 	Type   string          `json:"type"`
 	Room   string          `json:"room,omitempty"`
 	Client string          `json:"client,omitempty"`
 	Data   json.RawMessage `json:"data,omitempty"`
+}
+
+type scoreEntry struct {
+	Name      string `json:"name"`
+	Rank      int    `json:"rank"`
+	Score     int    `json:"score"`
+	Time      string `json:"time"`
+	Mode      string `json:"mode,omitempty"`
+	Map       string `json:"map,omitempty"`
+	CreatedAt string `json:"createdAt,omitempty"`
 }
 
 type client struct {
@@ -58,6 +69,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/save", saveHandler)
 	mux.HandleFunc("/api/load", loadHandler)
+	mux.HandleFunc("/api/scores", scoresHandler)
 	mux.HandleFunc("/ws", websocketHandler)
 	mux.Handle("/", http.FileServer(http.Dir("public")))
 
@@ -65,6 +77,110 @@ func main() {
 	log.Printf("Bomberman is running on http://localhost%s", addr)
 	log.Printf("LAN address: http://%s%s", localIP(), addr)
 	log.Fatal(http.ListenAndServe(addr, mux))
+}
+
+func scoresHandler(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeScores(w)
+	case http.MethodPost:
+		addScore(w, r)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func writeScores(w http.ResponseWriter) {
+	scores, err := readScores()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rankScores(scores))
+}
+
+func addScore(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	var entry scoreEntry
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&entry); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	entry.Name = strings.TrimSpace(entry.Name)
+	if entry.Name == "" {
+		entry.Name = "Player"
+	}
+	if len(entry.Name) > 18 {
+		entry.Name = entry.Name[:18]
+	}
+	if entry.Score < 0 {
+		entry.Score = 0
+	}
+	if entry.Time == "" {
+		entry.Time = "00:00"
+	}
+	entry.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+
+	scores, err := readScores()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	scores = append(scores, entry)
+	scores = rankScores(scores)
+	if err := writeScoresFile(scores); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(scores)
+}
+
+func readScores() ([]scoreEntry, error) {
+	data, err := os.ReadFile(scoresPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return []scoreEntry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var scores []scoreEntry
+	if len(data) == 0 {
+		return []scoreEntry{}, nil
+	}
+	if err := json.Unmarshal(data, &scores); err != nil {
+		return nil, err
+	}
+	return rankScores(scores), nil
+}
+
+func writeScoresFile(scores []scoreEntry) error {
+	data, err := json.MarshalIndent(rankScores(scores), "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(scoresPath, data, 0644)
+}
+
+func rankScores(scores []scoreEntry) []scoreEntry {
+	sortScores(scores)
+	for i := range scores {
+		scores[i].Rank = i + 1
+	}
+	return scores
+}
+
+func sortScores(scores []scoreEntry) {
+	for i := 1; i < len(scores); i++ {
+		current := scores[i]
+		j := i - 1
+		for j >= 0 && (scores[j].Score < current.Score || (scores[j].Score == current.Score && scores[j].Time > current.Time)) {
+			scores[j+1] = scores[j]
+			j--
+		}
+		scores[j+1] = current
+	}
 }
 
 func saveHandler(w http.ResponseWriter, r *http.Request) {
